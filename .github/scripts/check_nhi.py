@@ -4,7 +4,7 @@
 
 策略：
 1. 多重備援抓取網頁，找出更新日期
-2. 比對 CURRENT_DATA_DATE
+2. 比對基準＝線上 App 畫面上的 data-date（讀不到才退回 CURRENT_DATA_DATE 常數）
 3. 若有更新，找出 PDF 下載連結並下載到 artifact
 4. 寫入 GITHUB_OUTPUT 讓 workflow 後續步驟接手
 """
@@ -16,8 +16,13 @@ import urllib.request
 import urllib.error
 import urllib.parse
 
+# 比對基準的「退路」。正常情況下基準是 App 線上頁面自己的 data-date（見 fetch_app_data_date），
+# 只有讀不到 App 時才用這個常數，所以它落後時後果是誤報、不是漏報。
 CURRENT_DATA_DATE = "115.11.23"
 TARGET_URL = "https://www.nhi.gov.tw/ch/cp-7593-ad2a9-3397-1.html"
+# 線上 App（比對基準的單一真相）。見專案文件 claude/nhi-watch-endpoint.md：
+# 「端點不記錄任何 App 目前用什麼版本，比對請各 App 拿自己畫面上的資料日期去做」。
+APP_URL = "https://cc.selaginella.io/drug/"
 
 STRATEGIES = [
     {"name": "直連 (Chrome)", "url": TARGET_URL,
@@ -167,7 +172,7 @@ def date_key(d):
     except ValueError:
         return None
 
-def is_stale(found):
+def is_stale(found, base):
     """網站日期比系統基準舊 -> 疑似過期快取，不採信
 
     （見 CLAUDE.md「過期快取不得當結論」該條坑）
@@ -175,13 +180,44 @@ def is_stale(found):
     無法解析時回 False：寧可誤報一次「有更新」，
     也不要把讀不到的狀況誤判成「沒有更新」。
     """
-    a, b = date_key(found), date_key(CURRENT_DATA_DATE)
+    a, b = date_key(found), date_key(base)
     if a is None or b is None:
         return False
     return a < b
 
+def fetch_app_data_date():
+    """讀線上 App 畫面上的 data-date 當比對基準。
+
+    這是刻意的：版本的單一真相留在 App 自己身上，所以不會出現
+    「改版了卻忘記改偵測器裡的常數、於是每週收到假通知」。
+    抓不到回 None，呼叫端退回 CURRENT_DATA_DATE。
+    """
+    try:
+        html = fetch(APP_URL, STRATEGIES[0]['ua'])
+    except Exception as e:
+        print(f"  讀不到 App 頁面 ({type(e).__name__}: {e})")
+        return None
+    m = re.search(r'data-date="([\d.]+)"', html)
+    if not m:
+        print(f"  App 頁面讀到了（{len(html):,} bytes），但找不到 data-date 屬性")
+        return None
+    print(f"  App 資料日期: {m.group(1)}")
+    return m.group(1)
+
 def main():
-    print(f"系統當前資料版本: {CURRENT_DATA_DATE}")
+    print(f"讀取比對基準: {APP_URL}")
+    app_date = fetch_app_data_date()
+    if app_date:
+        base_date = app_date
+        base_src = "App 線上頁面的 data-date"
+        if normalize_date(app_date) != normalize_date(CURRENT_DATA_DATE):
+            print(f"  註：CURRENT_DATA_DATE 常數是 {normalize_date(CURRENT_DATA_DATE)}，"
+                  f"與 App 實際的 {normalize_date(app_date)} 不一致 -> 以 App 為準")
+    else:
+        base_date = CURRENT_DATA_DATE
+        base_src = "CURRENT_DATA_DATE 常數（讀不到 App，退回）"
+
+    print(f"系統當前資料版本: {normalize_date(base_date)}（來源: {base_src}）")
     print(f"目標頁面: {TARGET_URL}\n")
     
     new_date = None
@@ -198,12 +234,12 @@ def main():
             html = fetch(s['url'], s['ua'])
             print(f"  HTTP 200, 內容 {len(html):,} bytes")
             found = extract_chap9_date(html)
-            if found and is_stale(found):
+            if found and is_stale(found, base_date):
                 # 比基準舊 = 不可能是新版，必定是過期快取/鏡像。
                 # 不採信、也不當成「沒有更新」，直接換下一個策略。
                 stale_hits.append((s['name'], normalize_date(found)))
                 print(f"  ⚠ 疑似過期快取: {normalize_date(found)} 比系統基準 "
-                      f"{normalize_date(CURRENT_DATA_DATE)} 舊，不採信，改試下一個策略")
+                      f"{normalize_date(base_date)} 舊，不採信，改試下一個策略")
             elif found:
                 new_date = found
                 success_strategy = s['name']
@@ -233,7 +269,7 @@ def main():
         print()
     
     if not new_date:
-        base = normalize_date(CURRENT_DATA_DATE)
+        base = normalize_date(base_date)
         if stale_hits:
             detail = ", ".join(f"{n}={d}" for n, d in stale_hits)
             print(f"\n❌ 本週查不到：沒有任何來源給出可信日期（不早於基準 {base}）")
@@ -257,7 +293,7 @@ def main():
         sys.exit(1)
     
     new_n = normalize_date(new_date)
-    cur_n = normalize_date(CURRENT_DATA_DATE)
+    cur_n = normalize_date(base_date)
     
     print(f"\n比對結果 (來源: {success_strategy}):")
     print(f"  系統版本: {cur_n}")
