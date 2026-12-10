@@ -154,6 +154,32 @@ def normalize_date(d):
         return f"{int(parts[0])}.{int(parts[1])}.{int(parts[2])}"
     return d
 
+def date_key(d):
+    """把民國日期轉成可比大小的 tuple；無法解析回 None"""
+    n = normalize_date(d)
+    if not n:
+        return None
+    parts = re.split(r'[./]', n)
+    if len(parts) != 3:
+        return None
+    try:
+        return tuple(int(x) for x in parts)
+    except ValueError:
+        return None
+
+def is_stale(found):
+    """網站日期比系統基準舊 -> 疑似過期快取，不採信
+
+    （見 CLAUDE.md「過期快取不得當結論」該條坑）
+
+    無法解析時回 False：寧可誤報一次「有更新」，
+    也不要把讀不到的狀況誤判成「沒有更新」。
+    """
+    a, b = date_key(found), date_key(CURRENT_DATA_DATE)
+    if a is None or b is None:
+        return False
+    return a < b
+
 def main():
     print(f"系統當前資料版本: {CURRENT_DATA_DATE}")
     print(f"目標頁面: {TARGET_URL}\n")
@@ -163,6 +189,7 @@ def main():
     last_error = None
     success_strategy = None
     success_html = None
+    stale_hits = []
     
     for i, s in enumerate(STRATEGIES):
         print(f"嘗試 #{i+1}: {s['name']}")
@@ -170,8 +197,15 @@ def main():
         try:
             html = fetch(s['url'], s['ua'])
             print(f"  HTTP 200, 內容 {len(html):,} bytes")
-            new_date = extract_chap9_date(html)
-            if new_date:
+            found = extract_chap9_date(html)
+            if found and is_stale(found):
+                # 比基準舊 = 不可能是新版，必定是過期快取/鏡像。
+                # 不採信、也不當成「沒有更新」，直接換下一個策略。
+                stale_hits.append((s['name'], normalize_date(found)))
+                print(f"  ⚠ 疑似過期快取: {normalize_date(found)} 比系統基準 "
+                      f"{normalize_date(CURRENT_DATA_DATE)} 舊，不採信，改試下一個策略")
+            elif found:
+                new_date = found
                 success_strategy = s['name']
                 success_html = html
                 
@@ -199,14 +233,27 @@ def main():
         print()
     
     if not new_date:
-        print(f"\n❌ 所有策略都失敗")
-        print(f"最後錯誤: {last_error}")
+        base = normalize_date(CURRENT_DATA_DATE)
+        if stale_hits:
+            detail = ", ".join(f"{n}={d}" for n, d in stale_hits)
+            print(f"\n❌ 本週查不到：沒有任何來源給出可信日期（不早於基準 {base}）")
+            print(f"   疑似過期快取: {detail}")
+            if last_error:
+                print(f"   其餘來源錯誤: {last_error}")
+            print(f"   「查不到」不等於「沒有更新」，請手動確認: {TARGET_URL}")
+            err = f"查不到可信日期（基準 {base}）。疑似過期快取: {detail}"
+            if last_error:
+                err += f"；其餘來源錯誤: {last_error}"
+        else:
+            print(f"\n❌ 所有策略都失敗")
+            print(f"最後錯誤: {last_error}")
+            err = last_error or 'unknown'
         output_file = os.environ.get("GITHUB_OUTPUT")
         if output_file:
             with open(output_file, "a") as f:
                 f.write(f"updated=false\n")
                 f.write(f"check_failed=true\n")
-                f.write(f"error={last_error or 'unknown'}\n")
+                f.write(f"error={err}\n")
         sys.exit(1)
     
     new_n = normalize_date(new_date)
@@ -216,7 +263,8 @@ def main():
     print(f"  系統版本: {cur_n}")
     print(f"  網站版本: {new_n}")
     
-    is_updated = new_n != cur_n
+    nk, ck = date_key(new_n), date_key(cur_n)
+    is_updated = (nk > ck) if (nk and ck) else (new_n != cur_n)
     
     # === 如果有更新，下載 PDF ===
     pdf_downloaded = False
